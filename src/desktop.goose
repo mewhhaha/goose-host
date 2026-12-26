@@ -7,8 +7,6 @@ import platform.call;
 import platform.files;
 import backend;
 
-const READ_CHUNK: i64 = 65536;
-
 fn bind_local(fd: i64) -> i64 {
     var addr: u8[16] = [0;16];
     addr[0] = if WINDOWS { 2 } else { 16 };

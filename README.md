@@ -6,6 +6,20 @@ Experimental. Check each **native** job in [Loopback](../../actions/workflows/lo
 
 ## Run it
 
+Sign in to GitHub and open a successful [Loopback run on `main`](../../actions/workflows/loopback.yml?query=branch%3Amain). Download and extract the package for your machine. Run the command from the extracted directory.
+
+| Target | Package | Self-test |
+| --- | --- | --- |
+| Linux x86-64-v2 or newer | `goose-host-linux-x64.tar.gz` | `./echo --check` |
+| macOS arm64 | `goose-host-macos-arm64.tar.gz` | `./echo --check` |
+| Windows x64 | `goose-host-windows-x64.zip` | `.\echo.exe --check` in PowerShell |
+
+Omit `--check` to start the server. It prints `127.0.0.1:PORT` and accepts **one** client. Send arbitrary bytes to that address. For example, from a second shell with OpenBSD netcat, substitute the printed port in `printf 'hello\n' | nc -N 127.0.0.1 PORT`. On EOF the host finishes the echo, shuts down its write side, closes all handles and exits. The accept and idle deadlines are each 30 seconds.
+
+These experimental CI packages expire after three days. Each contains run instructions, dependency licenses and checksums. CI runs the self-test on the extracted binary and checks a real echo through EOF before upload. The packages have no distribution signature or notarization.
+
+### Build from source
+
 Build on Linux x86-64-v2 or newer with Python 3.12+, curl and a network connection for the first build. No system Goose installation, C compiler or installed Wasm runtime is required.
 
 ```sh
@@ -13,8 +27,6 @@ python3 build.py
 python3 tests/contract.py
 build/echo
 ```
-
-The last command prints `127.0.0.1:PORT` and accepts **one** client. Send arbitrary bytes to that address. For example, from a second shell with OpenBSD netcat, substitute the printed port in `printf 'hello\n' | nc -N 127.0.0.1 PORT`. On EOF the host finishes the echo, shuts down its write side, closes all handles and exits. The accept and idle deadlines are each 30 seconds.
 
 ## Native paths
 
@@ -37,13 +49,14 @@ xcrun ld -arch arm64 -platform_version macos 12.0 12.0 \
 otool -L build/echo
 ```
 
-Run `python3 tests/contract.py` on Linux and macOS, or `python tests/contract.py` on Windows. The workflow logs each native executable's size, checks the runner architecture, and inspects dependencies with readelf, otool or objdump. The uploaded Mac file is an object. Its size excludes the final link.
+Run `python3 tests/contract.py` on Linux and macOS, or `python tests/contract.py` on Windows. The workflow logs each native executable's size, checks the runner architecture, and inspects dependencies with readelf, otool or objdump. The intermediate `echo` artifact contains a Mac object. The `goose-host-macos-arm64` package contains the linked executable.
 
 ## Contract
 
 - `listen()`, `accept(listener)` and `wakeup()` yield a `Result` with an owned `handle` on success. `port(listener)` returns the ephemeral port in `value`. All handles belong to one event-loop owner with 64 live slots. No concurrent mutation or close is supported.
 - `close(h)` consumes the generation before releasing the OS resources, even on a close error. All copies become stale. Invalidated handles return `CLOSED`. A full table returns `FULL` after cleaning up newly acquired resources.
-- `read(h, buf)` and `write(h, bytes, budget = 16384)` return a positive count in `value` on success. Both reject empty buffers. A write offers at most the given positive byte budget in one nonblocking send. Retain the suffix and retry after writable readiness when blocked. The echo grows its buffer from 4 KiB to 32 KiB and then to 64 KiB only after full reads. It sends the entire suffix before reading again. A short read leads to a readiness wait. Consecutive full reads use the `READ_CHUNK` hint for sustained transfers (48 KiB on Linux and 64 KiB on macOS and Windows). After a gap, a read can use the full buffer again. Accepted sockets use TCP_NODELAY so a final small fragment can follow an earlier send without waiting for its ACK. `shutdown(h)` half-closes the write side.
+- `read(h, buf)` and `write(h, bytes, budget = 16384)` return a positive count in `value` on success. Both reject empty buffers. A write offers at most the given positive byte budget in one nonblocking send. Retain the suffix and retry after writable readiness when blocked. `shutdown(h)` half-closes the write side.
+- The echo grows its buffer from 4 KiB to 32 KiB and then to 64 KiB only after full reads. It sends the entire suffix before reading again. After a short read the example waits for readiness before receiving again. After a full read it tries another receive immediately. The shared `READ_CHUNK` hint is 64 KiB on all three platforms. Accepted sockets use TCP_NODELAY so a final small fragment can follow an earlier send without waiting for its ACK.
 - `wait(h, writing, wake, deadline)` validates both handles, checks the absolute monotonic nanosecond deadline from `now()`, then checks the wake before polling one socket. A closed or empty handle returns `CLOSED`, a wrong kind returns `INVALID`, and expiry returns `TIMEOUT`. None consume a pending wake. Interruption retries with the remaining time. Poll rounds up to milliseconds and can return late. Readiness observed **at or after** the deadline returns `TIMEOUT`. OS failures still report their error. Readiness is a hint to retry I/O, including on hangup or error. This lets the caller read buffered bytes before EOF.
 - `notify(wake)` sets one pending bit in that handle's generation. A burst before a valid, unexpired wait cancels exactly one such wait with `WOKEN`, even when the socket is already ready. The next wait can observe the unread data. Close discards the bit. All notifications come from the same owner before waiting. A wake allocates no socket or descriptor, and cannot interrupt an already blocking poll from another thread.
 - Check `code` before using the payload. `WOULD_BLOCK`, `INTERRUPTED`, `TIMEOUT`, `RESET`, `EOF`, `INVALID` and `FAILED` are distinct. Reset includes broken-pipe and abort errors. `native_error` preserves the positive errno or Windows error for OS failures. Logical outcomes such as an elapsed deadline carry zero.

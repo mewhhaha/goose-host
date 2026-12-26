@@ -5,9 +5,6 @@ import linux.tcp;
 import linux.poll;
 import linux.socket;
 
-// Stay below the 64 KiB boundary on Linux loopback while keeping the
-// number of sends low. This is a buffer sizing hint, not an I/O limit.
-const READ_CHUNK: i64 = 49152;
 const AGAIN: i64 = 11;
 const INTR: i64 = 4;
 const RESET: i64 = 104;
