@@ -74,7 +74,11 @@ def build(target, stage, wt, goose, aot):
     wt.run([goose, str(src / "echo.goose"), *flags, "--wasm-max-pages", "65536", "-o", str(wasm)])
     if target == "linux":
         result = OUT / "echo"
-        wt.link_linux_host(goose, aot, wt.tool_digest(aot), cache, "-O2", wasm, result)
+        # link_linux_host defaults to the builder's native extensions.
+        # Use wtime's release baseline for transfer between x64 machines.
+        compiler = wt.linux_linker(goose, aot, wt.tool_digest(aot), cache, "-O2", src)
+        wt.compile_native(*compiler, wasm, "x64", result,
+                          "--guard-pages", "--target-cpu", "x86-64-v2")
         result.chmod(0o755)
     else:
         linker = src / "link"

@@ -6,7 +6,7 @@ Experimental. Check each **native** job in [Loopback](../../actions/workflows/lo
 
 ## Run it
 
-Build on Linux x86-64 with Python 3.12+, curl and a network connection for the first build. No system Goose installation, C compiler or installed Wasm runtime is required.
+Build on Linux x86-64-v2 or newer with Python 3.12+, curl and a network connection for the first build. No system Goose installation, C compiler or installed Wasm runtime is required.
 
 ```sh
 python3 build.py
@@ -22,7 +22,7 @@ The last command prints `127.0.0.1:PORT` and accepts **one** client. Send arbitr
 
 | Target | Build output | Native interfaces and dependencies |
 | --- | --- | --- |
-| Linux x86-64 | `build/echo`, static ELF | [goose-linux](https://github.com/mewhhaha/goose-linux/tree/83cfb769d43ca0da64b79d6b6a7ad69b26a19f1c/src/linux) TCP, poll and fd helpers. wtime runner socket operation 7 supplies shutdown. No dynamic section. |
+| Linux x86-64 | `build/echo`, static ELF | [goose-linux](https://github.com/mewhhaha/goose-linux/tree/83cfb769d43ca0da64b79d6b6a7ad69b26a19f1c/src/linux) TCP, poll and fd helpers. wtime runner socket operation 7 supplies shutdown. The ELF targets wtime’s x86-64-v2 baseline regardless of the build runner. No dynamic section. |
 | macOS arm64 | `build/echo.macos.o`, then `build/echo` on Mac | wtime Mach-O writer and fixed Darwin call table, poll and per-socket SO_NOSIGPIPE. The final link uses libSystem. Check `otool -L` on the Mac. |
 | Windows x64 | `build/echo.exe`, PE32+ | wtime PE linker and fixed Windows call table, Winsock and WSAPoll. Direct imports are kernel32, shell32, bcrypt, ntdll and ws2_32 DLLs. |
 
