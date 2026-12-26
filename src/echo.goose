@@ -21,11 +21,11 @@ fn exchange(peer: host::Handle, wake: host::Handle, idle: i64) -> bool {
     var data: u8[65536] = [0;65536];
     var deadline = host::now()+idle;
     var blocked = false;
-    var partial = false;
+    var split = false;
     loop {
         let r = host::read(peer, data);
         if r.code == host::EOF {
-            if partial { write_stderr("partial write completed\n"); }
+            if split { write_stderr("multiple writes completed for one read\n"); }
             return report("shutdown", host::shutdown(peer));
         }
         if r.code == host::WOULD_BLOCK || r.code == host::INTERRUPTED {
@@ -46,7 +46,7 @@ fn exchange(peer: host::Handle, wake: host::Handle, idle: i64) -> bool {
                 continue;
             }
             if !report("write", w) { return false; }
-            if w.value < r.value-sent { partial = true; }
+            if w.value < r.value-sent { split = true; }
             sent += w.value;
             deadline = host::now()+idle;
         }
@@ -58,6 +58,10 @@ fn exchange(peer: host::Handle, wake: host::Handle, idle: i64) -> bool {
 fn check_priority(peer: host::Handle, wake: host::Handle) -> bool {
     let deadline = host::now()+10000000000;
     if !ready(peer, false, wake, deadline) { return false; }
+    if host::wait(peer, false, wake, host::now()).code != host::TIMEOUT {
+        write_stderr("expired deadline lost to a readable socket\n");
+        return false;
+    }
     for i in 1024 {
         let signals = if i%2 == 0 { 1 } else { 8 };
         for j in signals {
@@ -105,6 +109,25 @@ fn serve(listener: host::Handle, wake: host::Handle, idle: i64, priority: bool) 
 }
 
 fn check(listener: host::Handle, wake: host::Handle) -> bool {
+    // Exercise both sides of the post-poll cutoff without relying on a
+    // particular clock tick, scheduler delay or millisecond timer rounding.
+    if host::observed_ready(listener, 10, 9).code != host::OK ||
+       host::observed_ready(listener, 10, 10).code != host::TIMEOUT ||
+       host::observed_ready(listener, 10, 11).code != host::TIMEOUT {
+        write_stderr("deadline tie policy failed\n");
+        return false;
+    }
+    let empty = host::Handle {};
+    let future = host::now()+1000000000;
+    if host::wait(empty, false, wake, future).code != host::CLOSED ||
+       host::wait(listener, false, empty, future).code != host::CLOSED ||
+       host::wait(wake, false, wake, future).code != host::INVALID ||
+       host::wait(listener, false, listener, future).code != host::INVALID ||
+       host::notify(listener).code != host::INVALID ||
+       host::accept(wake).code != host::INVALID {
+        write_stderr("empty or wrong-kind handle accepted\n");
+        return false;
+    }
     let a = host::accept(listener);
     if a.code != host::WOULD_BLOCK || a.native_error == 0 {
         write_stderr("expected would block with native error\n");
@@ -128,7 +151,15 @@ fn check(listener: host::Handle, wake: host::Handle) -> bool {
     for i in 256 {
         if !report("burst", host::notify(wake)) { return false; }
     }
-    if host::wait(listener, true, wake, host::now()+1000000000).code != host::INVALID ||
+    let other = host::wakeup();
+    if !report("another wake", other) { return false; }
+    let isolated = host::wait(listener, false, other.handle, host::now()+10000000);
+    if !report("close other", host::close(other.handle)) || isolated.code != host::TIMEOUT {
+        write_stderr("wakes were not isolated\n");
+        return false;
+    }
+    if host::wait(listener, false, other.handle, host::now()+1000000000).code != host::CLOSED ||
+       host::wait(listener, true, wake, host::now()+1000000000).code != host::INVALID ||
        host::wait(listener, false, wake, host::now()).code != host::TIMEOUT ||
        host::wait(listener, false, wake, host::now()+2000000000).code != host::WOKEN {
         write_stderr("lost pending burst\n");
@@ -139,7 +170,7 @@ fn check(listener: host::Handle, wake: host::Handle) -> bool {
         return false;
     }
 
-    // Force table and descriptor reuse. Closing an undrained wake must
+    // Force slot reuse. Closing a pending wake must
     // neither wake its successor nor let a stale reference close it.
     var previous: host::Handle[64] = [host::Handle {};64];
     for i in 128 {
@@ -169,7 +200,7 @@ fn check(listener: host::Handle, wake: host::Handle) -> bool {
     var ok = count == many.len;
     if ok {
         for i in 24 {
-            let extra = host::listen();
+            let extra = if i%2 == 0 { host::listen() } else { host::wakeup() };
             if extra.code == host::OK { let _ = host::close(extra.handle); }
             if extra.code != host::FULL { ok = false; break; }
         }
@@ -178,6 +209,10 @@ fn check(listener: host::Handle, wake: host::Handle) -> bool {
         if host::close(many[i]).code != host::OK { ok = false; }
     }
     if !ok { write_stderr("capacity check failed\n"); return false; }
+    let fresh = host::wakeup();
+    if !report("wake after full", fresh) { return false; }
+    let quiet = host::wait(listener, false, fresh.handle, host::now()+10000000);
+    if !report("close fresh", host::close(fresh.handle)) || quiet.code != host::TIMEOUT { return false; }
     let replacement = host::listen();
     if !report("replacement", replacement) { return false; }
     let stale = host::port(many[0]).code == host::CLOSED && host::close(many[0]).code == host::CLOSED;

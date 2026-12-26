@@ -1,6 +1,5 @@
 namespace native;
 
-import binary;
 import platform.call;
 import platform.files;
 import desktop;
@@ -43,14 +42,3 @@ fn prepare(fd: i64) -> i64 {
 }
 fn create() -> i64 { prepare(checked(wosapi::call(wosapi::DARWIN_socket, 2, 1, 0))) }
 fn accept(fd: i64) -> i64 { prepare(checked(wosapi::call(wosapi::DARWIN_accept, fd, 0, 0))) }
-fn pair() -> i64,i64 {
-    var data: u8[8] = [0;8];
-    let rc = checked(wosapi::call(wosapi::DARWIN_socketpair, 1, 1, 0, wosapi::address(data)));
-    if rc < 0 { return rc, -1; }
-    let a = prepare(binary::u32le(data, 0));
-    let b = prepare(binary::u32le(data, 4));
-    if a >= 0 && b >= 0 { return a, b; }
-    if a >= 0 { let _ = close(a); }
-    if b >= 0 { let _ = close(b); }
-    return if a < 0 { a } else { b }, -1;
-}

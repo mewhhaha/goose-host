@@ -3,7 +3,6 @@ namespace native;
 import linux.fd;
 import linux.tcp;
 import linux.poll;
-import linux.wakeup;
 import linux.socket;
 
 const AGAIN: i64 = 11;
@@ -24,20 +23,10 @@ fn shutdown(fd: i64) -> i64 {
     return linuxabi::socket(7, fd, 1, empty);
 }
 
-fn pair() -> i64,i64 { return linux::wakeup(), -1; }
-fn notify(fd: i64) -> i64 { linux::notify(fd) }
-fn drain(fd: i64) -> i64 { linux::drain(fd) }
-
-// The caller retries the actual operation on HUP/ERR. Only that operation
-// can distinguish final buffered data, an orderly FIN and a reset.
-fn poll(fd: i64, writing: bool, wake: i64, ms: i64) -> i64 {
-    var set = linux::PollSet {};
-    let slot = linux::watch(set, fd, if writing { linux::WRITE } else { linux::READ });
-    if slot < 0 { return slot; }
-    let signal = linux::watch(set, wake, linux::READ);
-    if signal < 0 { return signal; }
-    let n = linux::wait(set, ms);
-    if n <= 0 { return n; }
-    if ((linux::ready(set, slot) | linux::ready(set, signal)) & linux::NVAL) != 0 { return -9; }
-    return if linux::ready(set, signal) != 0 { 2 } else { 1 };
+// Report HUP/ERR as readiness so the next operation can distinguish
+// buffered data, an orderly FIN and a reset.
+fn poll(fd: i64, writing: bool, ms: i64) -> i64 {
+    let mask = linux::wait_one(fd, if writing { linux::WRITE } else { linux::READ }, ms);
+    if mask <= 0 { return mask; }
+    return if (mask & linux::NVAL) != 0 { -9 } else { 1 };
 }
