@@ -48,22 +48,34 @@ fn send_all(t: Transfer&, data: const u8[:], budget: i64) -> bool {
     return true;
 }
 
-// Keep one outstanding buffer. Short exchanges only touch 4 KiB. Once a
-// read fills it, grow once and offer the full next read in one send.
+// Grow only after sending the entire previous read. Use the backend's
+// streaming size for consecutive full reads. After a gap, let one receive
+// take a whole buffer again to avoid splitting a request across sends.
 fn exchange(t: Transfer&) -> bool {
     var data: u8[>..] = [];
     data.resize(4096, 0);
+    var limit = data.len;
     loop {
-        let r = host::read(t.peer, data);
+        let r = host::read(t.peer, data[..limit]);
         if r.code == host::EOF { return report("shutdown", host::shutdown(t.peer)); }
         if r.code == host::WOULD_BLOCK || r.code == host::INTERRUPTED {
+            limit = data.len;
             if !ready(t.peer, false, t.wake, t.deadline) { return false; }
             continue;
         }
         if !report("read", r) { return false; }
         t.deadline = host::now()+t.idle;
-        if !send_all(t, data[..r.value], data.len) { return false; }
-        if r.value == data.len && data.len < 65536 { data.resize(65536, 0); }
+        if !send_all(t, data[..r.value], limit) { return false; }
+        if r.value < limit {
+            // A short read often drains the queue. Poll before retrying.
+            limit = data.len;
+            if !ready(t.peer, false, t.wake, t.deadline) { return false; }
+        } else if data.len < 65536 {
+            data.resize(if data.len == 4096 { 32768 } else { 65536 }, 0);
+            limit = data.len;
+        } else {
+            limit = host::READ_CHUNK;
+        }
     }
 }
 

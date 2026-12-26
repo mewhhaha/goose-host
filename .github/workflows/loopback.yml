@@ -10,7 +10,7 @@ concurrency:
   group: loopback-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: true
 env:
-  BASELINE: f0f303561cc952bfca21ac4e1c92025cb904dc95
+  BASELINE: 060d64a4d73f1b9ba87e38118053e2e41b6fe9d3
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -20,7 +20,7 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 build.py all
-      - name: Check out the first qualified echo for paired runs
+      - name: Check out the reference echo for paired runs
         if: github.event_name == 'push'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -64,7 +64,14 @@ fn create() -> i64 {
     return prepare(wosapi::call(wosapi::WINDOWS_WSASocketW, 2, 1, 0, 0, 0, 0x81), false);
 }
 fn accept(fd: i64) -> i64 {
+    // The listener's reference covers accept, including WOULD_BLOCK.
+    // Only a new socket needs its own reference.
+    let peer = wosapi::call(wosapi::WINDOWS_accept, fd, 0, 0);
+    if peer == -1 { return last(); }
     let rc = start();
-    if rc < 0 { return rc; }
-    return prepare(wosapi::call(wosapi::WINDOWS_accept, fd, 0, 0), true);
+    if rc < 0 {
+        let _ = wosapi::call(wosapi::WINDOWS_closesocket, peer);
+        return rc;
+    }
+    return prepare(peer, true);
 }

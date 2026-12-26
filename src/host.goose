@@ -3,6 +3,9 @@ namespace host;
 import os;
 import backend;
 
+// Suggested capacity for a streaming reader. Callers may use any valid slice.
+const READ_CHUNK: i64 = native::READ_CHUNK;
+
 const OK: i64 = 0;
 const WOULD_BLOCK: i64 = 1;
 const TIMEOUT: i64 = 2;

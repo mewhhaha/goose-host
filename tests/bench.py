@@ -13,16 +13,17 @@ from pathlib import Path
 
 from contract import EXE, WINDOWS, receive, server
 
-ROUNDS = 6
-SAMPLES = {5: 256, 16385: 16, 65536: 16}
+ROUNDS = 10
+SAMPLES = {5: 512, 16385: 256, 65536: 256}
+PROBES = (5, 16385)
 BLOCK = random.Random(42).randbytes(256 * 1024)
-BLOCKS = 512  # 128 MiB
+BLOCKS = 1024  # 256 MiB
 MIB = BLOCKS * len(BLOCK) // (1024 * 1024)
 
 
 def latency(exe, samples):
     with server(exe=exe) as (client, _):
-        # Both builds get identical client ACK / send behavior.
+        # Use the same client-side send policy for both builds.
         client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         for size, count in SAMPLES.items():
             payload = BLOCK[:size]
@@ -79,11 +80,12 @@ def usage(proc, client):
     return (info.ru_utime + info.ru_stime) * 1000, peak_kib
 
 
-def small_peak(exe):
+def footprint(exe, size):
     with server(exe=exe) as (client, proc):
-        client.sendall(b"hello")
-        if receive(client, 5) != b"hello":
-            raise AssertionError("corrupt small echo")
+        payload = BLOCK[:size]
+        client.sendall(payload)
+        if receive(client, size) != payload:
+            raise AssertionError(f"corrupt {size}-byte memory probe")
         _, peak = usage(proc, client)
         return peak
 
@@ -113,27 +115,58 @@ def stream(exe):
         return MIB / elapsed, cpu_ms, peak_kib
 
 
+def measurements(exe, samples, peaks, bulk):
+    yield "Executable bytes", exe.stat().st_size
+    for size, data in samples.items():
+        data.sort()
+        yield f"{size:,} B median RTT (us)", statistics.median(data)
+        for percentile in (95, 99):
+            rank = math.ceil(percentile * len(data) / 100)
+            yield f"{size:,} B p{percentile} RTT (us)", data[rank - 1]
+    for size, data in peaks.items():
+        yield f"{size:,} B peak (KiB)", statistics.median(data)
+    rate, cpu, peak = map(statistics.median, zip(*bulk))
+    yield f"{MIB} MiB throughput (MiB/s)", rate
+    yield f"{MIB} MiB server CPU (ms)", cpu
+    yield f"{MIB} MiB peak (KiB)", peak
+
+
 def compare(baseline):
     builds = [baseline, EXE]
     if baseline == EXE:
         raise SystemExit("use a separate baseline directory")
     samples = {exe: {size: [] for size in SAMPLES} for exe in builds}
-    small = {exe: [] for exe in builds}
+    peaks = {exe: {size: [] for size in PROBES} for exe in builds}
     bulk = {exe: [] for exe in builds}
     for i in range(ROUNDS):
         for exe in builds if i % 2 == 0 else reversed(builds):
-            small[exe].append(small_peak(exe))
+            for size in PROBES:
+                peaks[exe][size].append(footprint(exe, size))
             latency(exe, samples[exe])
             bulk[exe].append(stream(exe))
-    print(platform.system(), platform.machine(), ROUNDS, "paired rounds, one client")
-    for name, exe in zip(("baseline", "candidate"), builds):
-        print(f"{name} bytes={exe.stat().st_size} single_5B_peak_KiB={statistics.median(small[exe]):.0f}")
-        for size, data in samples[exe].items():
-            data.sort()
-            p95 = data[math.ceil(0.95 * len(data)) - 1]
-            print(f"{name} {size} B RTT us n={len(data)} median={statistics.median(data):.2f} p95={p95:.2f}")
-        rate, cpu, peak = map(statistics.median, zip(*bulk[exe]))
-        print(f"{name} {MIB} MiB medians MiB/s={rate:.1f} process_cpu_ms={cpu:.2f} peak_KiB={peak:.0f}")
+
+    before, after = [dict(measurements(e, samples[e], peaks[e], bulk[e])) for e in builds]
+    counts = ", ".join(f"{size:,} B x {ROUNDS * n:,}" for size, n in SAMPLES.items())
+    old = os.environ.get("BASELINE", "baseline")[:10]
+    new = os.environ.get("GITHUB_SHA", "candidate")[:10]
+    lines = [
+        f"### {platform.system()} {platform.machine()} loopback",
+        "",
+        f"One client, {ROUNDS} alternating pairs. Timed round trips per build are {counts}.",
+        "",
+        f"| Metric | {old} | {new} | Change |",
+        "| --- | ---: | ---: | ---: |",
+    ]
+    for key, a in before.items():
+        b = after[key]
+        delta = f"{b / a - 1:+.1%}" if a else "n/a"
+        digits = 0 if key.endswith(("bytes", "(KiB)")) else 2
+        lines.append(f"| {key} | {a:,.{digits}f} | {b:,.{digits}f} | {delta} |")
+    table = "\n".join(lines)
+    print(table)
+    if path := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(path, "a", encoding="utf-8") as summary:
+            print(table, file=summary)
 
 
 if __name__ == "__main__":

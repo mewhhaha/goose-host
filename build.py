@@ -83,8 +83,11 @@ def build(target, stage, wt, goose, aot):
     cache = OUT / "cache"
     cache.mkdir(exist_ok=True)
     wasm = src / "echo.wasm"
-    flags = [*wt.WASM_MEM64_FLAGS, "--cache-dir", str(cache), *wt.WASM_OPT_FLAGS, "-O2"]
-    wt.run([goose, str(src / "echo.goose"), *flags, "--wasm-max-pages", "65536", "-o", str(wasm)])
+    flags = ["--cache-dir", str(cache), *wt.WASM_OPT_FLAGS, "-O2"]
+    # The echo owns a few bounded stacks. Use the compiler's native memory64
+    # layout for it and leave the bootstrap linkers on wtime's pinned layout.
+    wt.run([goose, str(src / "echo.goose"), "--target", "wasm-direct", "--wasm-memory64",
+            "--wasm-sparse-stacks", *flags, "--wasm-max-pages", "65536", "-o", str(wasm)])
     if target == "linux":
         result = OUT / "echo"
         enable_nodelay(wt)
@@ -98,7 +101,7 @@ def build(target, stage, wt, goose, aot):
         linker = src / "link"
         module = src / "link.wasm"
         wt.build_goose(goose, "src/tool_link.goose",
-                       [*flags, "--wasm-max-pages", wt.AOT_PAGES, "-o", str(module)],
+                       [*wt.WASM_MEM64_FLAGS, *flags, "--wasm-max-pages", wt.AOT_PAGES, "-o", str(module)],
                        tool_os="windows" if target == "windows" else "macos_arm")
         wt.compile_native(aot, wt.tool_digest(aot), module, "x64", linker)
         linker.chmod(0o700)
