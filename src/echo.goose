@@ -38,6 +38,10 @@ fn send_all(t: Transfer&, data: const u8[:], budget: i64) -> bool {
             continue;
         }
         if !report("write", w) { return false; }
+        if w.value <= 0 || w.value > budget || w.value > data.len-sent {
+            write_stderr("write outside offered range\n");
+            return false;
+        }
         sent += w.value;
         t.deadline = host::now()+t.idle;
     }

@@ -57,6 +57,7 @@ Run `python3 tests/contract.py` on Linux and macOS, or `python tests/contract.py
 Pushes to `main` build the [first qualified echo](https://github.com/mewhhaha/goose-host/commit/f0f303561cc952bfca21ac4e1c92025cb904dc95) from its own pinned sources alongside the current build. On each native runner the shared suite runs first. The comparison uses one client and six rounds, alternating which executable runs first. To repeat locally, put the original executable in `build/baseline/` and run `python3 tests/bench.py build/baseline` (use `python` on Windows).
 
 - Round trips use a persistent connection, a TCP_NODELAY client, two warm-ups per size and a byte check after each timed reply. The script reports pooled median and p95 for 5, 16,385 and 65,536 bytes.
+- A fresh process echoes just five bytes for a separate small-message peak memory measurement.
 - A separate 128 MiB transfer sends concurrently with a verifying receiver. The report includes median end-to-end throughput, median whole-server CPU time for that transfer, median peak resident memory and executable size. Linux reads VmHWM before teardown, macOS uses wait4 and Windows reads peak working set. Timer resolution and memory accounting differ by OS.
 - Compare builds within a job. Hosted scheduling and the Python client affect timings, so the suite checks correctness without imposing a speed threshold.
 

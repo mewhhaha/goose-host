@@ -79,6 +79,15 @@ def usage(proc, client):
     return (info.ru_utime + info.ru_stime) * 1000, peak_kib
 
 
+def small_peak(exe):
+    with server(exe=exe) as (client, proc):
+        client.sendall(b"hello")
+        if receive(client, 5) != b"hello":
+            raise AssertionError("corrupt small echo")
+        _, peak = usage(proc, client)
+        return peak
+
+
 def stream(exe):
     def send():
         for _ in range(BLOCKS):
@@ -109,14 +118,16 @@ def compare(baseline):
     if baseline == EXE:
         raise SystemExit("use a separate baseline directory")
     samples = {exe: {size: [] for size in SAMPLES} for exe in builds}
+    small = {exe: [] for exe in builds}
     bulk = {exe: [] for exe in builds}
     for i in range(ROUNDS):
         for exe in builds if i % 2 == 0 else reversed(builds):
+            small[exe].append(small_peak(exe))
             latency(exe, samples[exe])
             bulk[exe].append(stream(exe))
     print(platform.system(), platform.machine(), ROUNDS, "paired rounds, one client")
     for name, exe in zip(("baseline", "candidate"), builds):
-        print(name, "bytes", exe.stat().st_size)
+        print(f"{name} bytes={exe.stat().st_size} single_5B_peak_KiB={statistics.median(small[exe]):.0f}")
         for size, data in samples[exe].items():
             data.sort()
             p95 = data[math.ceil(0.95 * len(data)) - 1]
