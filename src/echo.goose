@@ -53,7 +53,39 @@ fn exchange(peer: host::Handle, wake: host::Handle, idle: i64) -> bool {
     }
 }
 
-fn serve(listener: host::Handle, wake: host::Handle, idle: i64) -> bool {
+// Leave a byte unread so the socket is continuously ready, independently
+// of the timing of either the client or the notification transport.
+fn check_priority(peer: host::Handle, wake: host::Handle) -> bool {
+    let deadline = host::now()+10000000000;
+    if !ready(peer, false, wake, deadline) { return false; }
+    for i in 1024 {
+        let signals = if i%2 == 0 { 1 } else { 8 };
+        for j in signals {
+            if !report("notify", host::notify(wake)) { return false; }
+        }
+        let first = host::wait(peer, false, wake, deadline);
+        if first.code != host::WOKEN {
+            var line: u8[>..] = [];
+            format(line, "wake lost priority at round ", i, " code=", first.code, "\n");
+            write_stderr(line);
+            return false;
+        }
+        if !ready(peer, false, wake, deadline) {
+            write_stderr("expected unread byte after one wake\n");
+            return false;
+        }
+    }
+    var marker: u8[1] = [0];
+    if host::read(peer, marker).value != 1 || marker[0] != 33 { return false; }
+    // The client keeps the connection open without sending more bytes.
+    if host::wait(peer, false, wake, host::now()+100000000).code != host::TIMEOUT {
+        write_stderr("unexpected wake after consuming the marker\n");
+        return false;
+    }
+    return report("shutdown", host::shutdown(peer));
+}
+
+fn serve(listener: host::Handle, wake: host::Handle, idle: i64, priority: bool) -> bool {
     let port = host::port(listener);
     if !report("port", port) || port.value == 0 { return false; }
     var line: u8[>..] = [];
@@ -67,7 +99,7 @@ fn serve(listener: host::Handle, wake: host::Handle, idle: i64) -> bool {
             continue;
         }
         if !report("accept", a) { return false; }
-        let ok = exchange(a.handle, wake, idle);
+        let ok = if priority { check_priority(a.handle, wake) } else { exchange(a.handle, wake, idle) };
         return report("close peer", host::close(a.handle)) && ok;
     }
 }
@@ -90,6 +122,22 @@ fn check(listener: host::Handle, wake: host::Handle) -> bool {
         return false;
     }
     if host::wait(listener, false, wake, host::now()+20000000).code != host::TIMEOUT { return false; }
+
+    // A burst on an idle socket cancels one valid wait. A rejected or
+    // already expired wait must leave that cancellation pending.
+    for i in 256 {
+        if !report("burst", host::notify(wake)) { return false; }
+    }
+    if host::wait(listener, true, wake, host::now()+1000000000).code != host::INVALID ||
+       host::wait(listener, false, wake, host::now()).code != host::TIMEOUT ||
+       host::wait(listener, false, wake, host::now()+2000000000).code != host::WOKEN {
+        write_stderr("lost pending burst\n");
+        return false;
+    }
+    if host::wait(listener, false, wake, host::now()+100000000).code != host::TIMEOUT {
+        write_stderr("spurious wake after coalesced burst\n");
+        return false;
+    }
 
     // Force table and descriptor reuse. Closing an undrained wake must
     // neither wake its successor nor let a stale reference close it.
@@ -140,8 +188,9 @@ fn main() {
     let argv = args();
     let checking = argv.len == 2 && argv[1] == "--check";
     let short = argv.len == 2 && argv[1] == "--short-idle";
-    if argv.len > 1 && !checking && !short {
-        write_stderr("usage: echo [--check | --short-idle]\n");
+    let priority = argv.len == 2 && argv[1] == "--check-priority";
+    if argv.len > 1 && !checking && !short && !priority {
+        write_stderr("usage: echo [--check | --check-priority | --short-idle]\n");
         exit(2);
     }
     let listener = host::listen();
@@ -152,7 +201,7 @@ fn main() {
         exit(1);
     }
     let ok = if checking { check(listener.handle, wake.handle) }
-             else { serve(listener.handle, wake.handle, if short { 150000000 } else { 30000000000 }) };
+             else { serve(listener.handle, wake.handle, if short { 150000000 } else { 30000000000 }, priority) };
     let a = report("close wake", host::close(wake.handle));
     let b = report("close listener", host::close(listener.handle));
     if !ok || !a || !b { exit(1); }

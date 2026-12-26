@@ -61,6 +61,13 @@ class Contract(unittest.TestCase):
         self.assertIn(b"lifetime, deadline, cancellation and wake passed", result.stdout)
         self.assertGreaterEqual(time.monotonic() - started, 0.05)
 
+    def test_wake_precedes_readable_stream_and_coalesces(self):
+        with server("--check-priority") as (client, _):
+            client.sendall(b"!")
+            # Do not half-close. After the server consumes the marker it
+            # must observe a quiet wait before shutting down its write side.
+            self.assertEqual(client.recv(1), b"")
+
     def test_split_binary_order_and_fin(self):
         with server() as (client, _):
             for part in (b"x", b"\0\xff", bytes(range(256))*257, os.urandom(174263)):
