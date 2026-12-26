@@ -1,0 +1,75 @@
+name: Loopback
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: loopback-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 build.py all
+      - name: Identify outputs and direct imports
+        run: |
+          file build/echo build/echo.macos.o build/echo.exe
+          readelf -d build/echo
+          objdump -p build/echo.exe | grep 'DLL Name'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: echo
+          retention-days: 3
+          path: |
+            build/echo
+            build/echo.macos.o
+            build/echo.exe
+            build/LICENSE-*
+  native:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: X64
+          - os: macos-15
+            arch: ARM64
+          - os: windows-2025
+            arch: X64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: echo
+          path: build
+      - name: Check native runner
+        shell: bash
+        run: test "$RUNNER_ARCH" = "${{ matrix.arch }}"
+      - if: runner.os == 'Linux'
+        run: chmod +x build/echo
+      - if: runner.os == 'macOS'
+        run: |
+          xcrun ld -arch arm64 -platform_version macos 12.0 12.0 -syslibroot "$(xcrun --show-sdk-path)" -lSystem -e _main -o build/echo build/echo.macos.o
+          file build/echo
+          otool -L build/echo
+      - name: Run shared suite
+        shell: bash
+        run: python tests/contract.py
+      - name: Check lifetime under a low descriptor limit
+        if: runner.os == 'Linux'
+        run: prlimit --nofile=72:72 -- build/echo --check

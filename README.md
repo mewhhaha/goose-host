@@ -1,26 +1,55 @@
 # goose-host
 
-Experimental native host layer for Goose on Linux, macOS, and Windows. One application-facing API, with an implementation and executable tests for each platform.
+A single-owner, nonblocking Goose host for IPv4 loopback TCP. [The example](src/echo.goose) uses [one API](src/host.goose) on Linux x86-64, macOS arm64 and Windows x64. No application code switches on the OS.
 
-**Status:** Design scaffold. No backend has passed this repository's contract tests yet. [goose-linux](https://github.com/mewhhaha/goose-linux) remains the existing Linux implementation and is not being moved or deprecated. [wtime](https://github.com/mewhhaha/wtime) remains the Wasm runtime and AOT toolchain.
+Experimental. Check each **native** job in [Loopback](../../actions/workflows/loopback.yml) for qualification. A successful build alone only verifies code generation. [goose-linux](https://github.com/mewhhaha/goose-linux) remains the Linux implementation in its original repository.
 
-## First slice
+## Run it
 
-Build the same loopback echo program on Linux x86-64, macOS arm64, and Windows x64, using each platform's native host path. Adapt or reference existing implementations where possible; don't copy the DD runtime or create another Wasm runtime. Start with one owner/event loop, no worker pool.
+Build on Linux x86-64-v2 or newer with Python 3.12+, curl and a network connection for the first build. No system Goose installation, C compiler or installed Wasm runtime is required.
 
-| Area | Shared contract |
-| --- | --- |
-| TCP | Listen on loopback with an ephemeral port, nonblocking accept, partial reads and writes, ordered bytes, explicit shutdown and close. |
-| Readiness | Wait on sockets and an explicit wake source with a monotonic deadline. Normalize readiness and close/error behavior at the boundary, rather than exposing kernel-specific event flags. |
-| Owned handles | Close once. A closed handle must never deliver a stale event to its replacement. All failed creations and cancellations release their resources. |
-| Errors | Distinguish would-block, timeout, reset and EOF. Preserve the native error for diagnosis. Never report a missing capability as success. |
+```sh
+python3 build.py
+python3 tests/contract.py
+build/echo
+```
 
-Linux starts from the existing goose-linux host. macOS and Windows should reuse what wtime can already supply; document what still requires an OS adapter or additional runtime support. Build output and dynamic dependencies are reported separately for each platform. “Native” does not imply “no system libraries.”
+The last command prints `127.0.0.1:PORT` and accepts **one** client. Send arbitrary bytes to that address. For example, from a second shell with OpenBSD netcat, substitute the printed port in `printf 'hello\n' | nc -N 127.0.0.1 PORT`. On EOF the host finishes the echo, shuts down its write side, closes all handles and exits. The accept and idle deadlines are each 30 seconds.
+
+## Native paths
+
+`python3 build.py all` uses SHA-256-verified releases of [goosew v2026.6-29](https://github.com/mewhhaha/goose-to-wasm/releases/tag/v2026.6-29) and [wtime-aot v0.18.55](https://github.com/mewhhaha/wtime/releases/tag/v0.18.55). It compiles direct memory64 Wasm with fixed regions, then builds trusted linkers from [wtime](https://github.com/mewhhaha/wtime/tree/7f63f82672c5a792fc0517cf405eb9b6057dcd83). These internal interfaces allow raw OS calls and pointers. Use trusted sources only. All adapters are Goose, with no new C glue.
+
+| Target | Build output | Native interfaces and dependencies |
+| --- | --- | --- |
+| Linux x86-64 | `build/echo`, static ELF | [goose-linux](https://github.com/mewhhaha/goose-linux/tree/83cfb769d43ca0da64b79d6b6a7ad69b26a19f1c/src/linux) TCP, poll and fd helpers. wtime runner socket operation 7 supplies shutdown. The ELF targets wtime’s x86-64-v2 baseline regardless of the build runner. No dynamic section. |
+| macOS arm64 | `build/echo.macos.o`, then `build/echo` on Mac | wtime Mach-O writer and fixed Darwin call table, poll and per-socket SO_NOSIGPIPE. The final link uses libSystem. Check `otool -L` on the Mac. |
+| Windows x64 | `build/echo.exe`, PE32+ | wtime PE linker and fixed Windows call table, Winsock and WSAPoll. Direct imports are kernel32, shell32, bcrypt, ntdll and ws2_32 DLLs. |
+
+The desktop adapters use wtime's platform slots directly to keep original OS errors that its WASI normalization would collapse. Each live Windows socket holds a Winsock startup reference. The platform selection and toolchain pins live in [build.py](build.py). The build uses disposable sources and keeps verified archives under `build/`.
+
+To repeat CI, copy the target output into `build/` at the same revision on each native machine. On Apple Silicon with the command-line tools installed, link first.
+
+```sh
+xcrun ld -arch arm64 -platform_version macos 12.0 12.0 \
+  -syslibroot "$(xcrun --show-sdk-path)" -lSystem -e _main \
+  -o build/echo build/echo.macos.o
+otool -L build/echo
+```
+
+Run `python3 tests/contract.py` on Linux and macOS, or `python tests/contract.py` on Windows. The workflow logs each native executable's size, checks the runner architecture, and inspects dependencies with readelf, otool or objdump. The uploaded Mac file is an object. Its size excludes the final link.
+
+## Contract
+
+- `listen()`, `accept(listener)` and `wakeup()` yield a `Result` with an owned `handle` on success. `port(listener)` returns the ephemeral port in `value`. All handles belong to one event-loop owner with 64 live slots. No concurrent mutation or close is supported.
+- `close(h)` consumes the generation before releasing the OS resources, even on a close error. All copies become stale. Invalidated handles return `CLOSED`. A full table returns `FULL` after cleaning up newly acquired resources.
+- `read(h, buf)` and `write(h, bytes)` return a positive count in `value` on success. Both reject empty buffers. Writes offer at most 16 KiB per call. Retain the suffix and retry after writable readiness when blocked. The example buffers at most 64 KiB before pausing reads. `shutdown(h)` half-closes the write side.
+- `wait(h, writing, wake, deadline)` validates both handles, checks the absolute monotonic nanosecond deadline from `now()`, then checks the wake before polling one socket. A closed or empty handle returns `CLOSED`, a wrong kind returns `INVALID`, and expiry returns `TIMEOUT`. None consume a pending wake. Interruption retries with the remaining time. Poll rounds up to milliseconds and can return late. Readiness observed **at or after** the deadline returns `TIMEOUT`. OS failures still report their error. Readiness is a hint to retry I/O, including on hangup or error. This lets the caller read buffered bytes before EOF.
+- `notify(wake)` sets one pending bit in that handle's generation. A burst before a valid, unexpired wait cancels exactly one such wait with `WOKEN`, even when the socket is already ready. The next wait can observe the unread data. Close discards the bit. All notifications come from the same owner before waiting. A wake allocates no socket or descriptor, and cannot interrupt an already blocking poll from another thread.
+- Check `code` before using the payload. `WOULD_BLOCK`, `INTERRUPTED`, `TIMEOUT`, `RESET`, `EOF`, `INVALID` and `FAILED` are distinct. Reset includes broken-pipe and abort errors. `native_error` preserves the positive errno or Windows error for OS failures. Logical outcomes such as an elapsed deadline carry zero.
 
 ## Qualification
 
-Run the same behavioral suite on actual Linux, macOS and Windows runners. Check split reads/writes, backpressure, EOF/reset, deadline expiry, wakeup, cancellation and repeated open/close. Use only loopback in automated tests. Cross-compilation is useful, but does not count as a runtime pass. Once those checks are green, compare baseline and candidate at matched payloads and concurrency, reporting latency, CPU, peak memory and artifact size.
+[The shared client](tests/contract.py) runs the executable against loopback only. It checks ordered binary fragments, FIN, abortive close including the exact native reset code, an idle timeout and a 12 MiB transfer. The client withholds reads until it observes a blocked server write, then verifies every byte. Multiple writes per read include the API's 16 KiB cap and do not establish a kernel short send. The priority fixture holds one byte unread for 1,024 rounds of single and burst notifications, then checks for a quiet timeout. `build/echo --check` exercises would-block, deadline expiry, queued cancellation, pending wake reuse and isolation, double close, table exhaustion and recovery. Linux CI repeats it under a 72-descriptor limit.
 
-## Later
-
-Add root-scoped file access and positional I/O as the second slice. Specify durability and locking separately before adopting this in SQLite or DD. Keep platform-specific optimizations behind tested semantics. DNS, TLS, subprocesses, worker orchestration, and production deployment are out of scope for the first slice.
+After all three native runs are green, compare baseline and candidate at matched payloads and concurrency, reporting latency, CPU, peak memory and executable size. File access, durability, locking, DNS, TLS, subprocesses, worker orchestration and production deployment are later work.
