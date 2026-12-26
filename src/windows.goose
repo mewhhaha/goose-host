@@ -15,6 +15,7 @@ const ABORT: i64 = 10053;
 const PIPE: i64 = 10058;
 const TIMEOUT: i64 = 10060;
 
+let SETOPT = wosapi::WINDOWS_setsockopt;
 let BIND = wosapi::WINDOWS_bind;
 let LISTEN = wosapi::WINDOWS_listen;
 let LOCAL = wosapi::WINDOWS_getsockname;
@@ -46,7 +47,7 @@ fn prepare(fd: i64, accepted: bool) -> i64 {
     var rc = checked(wosapi::call(wosapi::WINDOWS_ioctlsocket, fd, 0x8004667e, wosapi::address(on)));
     if rc == 0 && !accepted {
         // SO_EXCLUSIVEADDRUSE before binding the listener.
-        rc = checked(wosapi::call(wosapi::WINDOWS_setsockopt, fd, 65535, 0xfffffffb, wosapi::address(on), 4));
+        rc = checked(wosapi::call(SETOPT, fd, 65535, 0xfffffffb, wosapi::address(on), 4));
     }
     if rc == 0 && accepted && (wosapi::call(wosapi::WINDOWS_SetHandleInformation, fd, 1, 0) & 0xffffffff) == 0 {
         rc = -(wosapi::call(wosapi::WINDOWS_GetLastError) & 0xffffffff);

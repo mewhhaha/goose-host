@@ -9,21 +9,37 @@ permissions:
 concurrency:
   group: loopback-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: true
+env:
+  BASELINE: f0f303561cc952bfca21ac4e1c92025cb904dc95
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: python3 build.py all
+      - name: Check out the first qualified echo for paired runs
+        if: github.event_name == 'push'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ env.BASELINE }}
+          path: reference
+      - name: Build the reference from its own pinned sources
+        if: github.event_name == 'push'
+        run: |
+          mkdir -p reference/build build/baseline
+          cp build/*.tar.gz reference/build/
+          python3 reference/build.py all
+          cp reference/build/{echo,echo.macos.o,echo.exe,LICENSE-*} build/baseline/
       - name: Identify outputs and direct imports
         run: |
           file build/echo build/echo.macos.o build/echo.exe
           readelf -d build/echo
           objdump -p build/echo.exe | grep 'DLL Name'
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: echo
           retention-days: 3
@@ -32,6 +48,7 @@ jobs:
             build/echo.macos.o
             build/echo.exe
             build/LICENSE-*
+            build/baseline/
   native:
     needs: build
     strategy:
@@ -47,13 +64,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 8
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: echo
           path: build
@@ -61,10 +78,18 @@ jobs:
         shell: bash
         run: test "$RUNNER_ARCH" = "${{ matrix.arch }}"
       - if: runner.os == 'Linux'
-        run: chmod +x build/echo
+        run: |
+          chmod +x build/echo
+          if [ -f build/baseline/echo ]; then chmod +x build/baseline/echo; fi
       - if: runner.os == 'macOS'
         run: |
-          xcrun ld -arch arm64 -platform_version macos 12.0 12.0 -syslibroot "$(xcrun --show-sdk-path)" -lSystem -e _main -o build/echo build/echo.macos.o
+          for object in build/echo.macos.o build/baseline/echo.macos.o; do
+            if [ -f "$object" ]; then
+              xcrun ld -arch arm64 -platform_version macos 12.0 12.0 \
+                -syslibroot "$(xcrun --show-sdk-path)" -lSystem -e _main \
+                -o "${object%.macos.o}" "$object"
+            fi
+          done
           file build/echo
           otool -L build/echo
       - name: Run shared suite
@@ -73,3 +98,9 @@ jobs:
       - name: Check lifetime under a low descriptor limit
         if: runner.os == 'Linux'
         run: prlimit --nofile=72:72 -- build/echo --check
+      - name: Compare native echo performance
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          echo "baseline $BASELINE candidate $GITHUB_SHA"
+          python tests/bench.py build/baseline

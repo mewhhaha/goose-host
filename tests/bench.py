@@ -1,0 +1,131 @@
+"""Pair the two native executables on one runner, with one client at a time."""
+import ctypes
+import math
+import os
+import platform
+import random
+import socket
+import statistics
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from contract import EXE, WINDOWS, receive, server
+
+ROUNDS = 6
+SAMPLES = {5: 256, 16385: 16, 65536: 16}
+BLOCK = random.Random(42).randbytes(256 * 1024)
+BLOCKS = 512  # 128 MiB
+MIB = BLOCKS * len(BLOCK) // (1024 * 1024)
+
+
+def latency(exe, samples):
+    with server(exe=exe) as (client, _):
+        # Both builds get identical client ACK / send behavior.
+        client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        for size, count in SAMPLES.items():
+            payload = BLOCK[:size]
+            for i in range(count + 2):
+                start = time.perf_counter_ns()
+                client.sendall(payload)
+                reply = receive(client, size)
+                elapsed = time.perf_counter_ns() - start
+                if reply != payload:
+                    raise AssertionError(f"corrupt {size}-byte echo")
+                if i >= 2:
+                    samples[size].append(elapsed / 1000)
+        finish(client)
+
+
+def finish(client):
+    client.shutdown(socket.SHUT_WR)
+    if client.recv(1):
+        raise AssertionError("unexpected bytes before EOF")
+
+
+def usage(proc, client):
+    # Sample the child's own high-water mark. On Linux wait4's ru_maxrss
+    # can include the Python parent's address space before exec.
+    if WINDOWS:
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = wintypes.HANDLE(int(proc._handle))  # borrowed from CPython
+        # PROCESS_MEMORY_COUNTERS starts with two DWORDs and eight SIZE_Ts.
+        class Counters(ctypes.Structure):
+            _fields_ = [("size", wintypes.DWORD), ("faults", wintypes.DWORD),
+                        ("peak", ctypes.c_size_t), ("rest", ctypes.c_size_t * 7)]
+
+        counters = Counters()
+        counters.size = ctypes.sizeof(counters)
+        if not kernel.K32GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.size):
+            raise ctypes.WinError(ctypes.get_last_error())
+        finish(client)
+        proc.wait(timeout=5)
+        times = [ctypes.c_uint64() for _ in range(4)]
+        if not kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return (times[2].value + times[3].value) / 10000, counters.peak / 1024
+
+    if sys.platform == "linux":
+        lines = Path(f"/proc/{proc.pid}/status").read_text().splitlines()
+        peak_kib = int(next(line.split()[1] for line in lines if line.startswith("VmHWM:")))
+    finish(client)
+    _, status, info = os.wait4(proc.pid, 0)
+    proc.returncode = os.waitstatus_to_exitcode(status)
+    if sys.platform == "darwin":
+        peak_kib = info.ru_maxrss / 1024
+    return (info.ru_utime + info.ru_stime) * 1000, peak_kib
+
+
+def stream(exe):
+    def send():
+        for _ in range(BLOCKS):
+            client.sendall(BLOCK)
+
+    with server(exe=exe) as (client, proc), ThreadPoolExecutor(1) as pool:
+        buf = bytearray(len(BLOCK))
+        view = memoryview(buf)
+        start = time.perf_counter()
+        sender = pool.submit(send)
+        for _ in range(BLOCKS):
+            pos = 0
+            while pos < len(buf):
+                n = client.recv_into(view[pos:])
+                if not n:
+                    raise AssertionError("early EOF in stream")
+                pos += n
+            if buf != BLOCK:
+                raise AssertionError("corrupt stream")
+        sender.result(timeout=5)
+        elapsed = time.perf_counter() - start
+        cpu_ms, peak_kib = usage(proc, client)
+        return MIB / elapsed, cpu_ms, peak_kib
+
+
+def compare(baseline):
+    builds = [baseline, EXE]
+    if baseline == EXE:
+        raise SystemExit("use a separate baseline directory")
+    samples = {exe: {size: [] for size in SAMPLES} for exe in builds}
+    bulk = {exe: [] for exe in builds}
+    for i in range(ROUNDS):
+        for exe in builds if i % 2 == 0 else reversed(builds):
+            latency(exe, samples[exe])
+            bulk[exe].append(stream(exe))
+    print(platform.system(), platform.machine(), ROUNDS, "paired rounds, one client")
+    for name, exe in zip(("baseline", "candidate"), builds):
+        print(name, "bytes", exe.stat().st_size)
+        for size, data in samples[exe].items():
+            data.sort()
+            p95 = data[math.ceil(0.95 * len(data)) - 1]
+            print(f"{name} {size} B RTT us n={len(data)} median={statistics.median(data):.2f} p95={p95:.2f}")
+        rate, cpu, peak = map(statistics.median, zip(*bulk[exe]))
+        print(f"{name} {MIB} MiB medians MiB/s={rate:.1f} process_cpu_ms={cpu:.2f} peak_KiB={peak:.0f}")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: python tests/bench.py BASELINE_DIRECTORY")
+    compare((Path(sys.argv[1]) / EXE.name).resolve())

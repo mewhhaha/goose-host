@@ -36,6 +36,11 @@ fn port(fd: i64) -> i64 {
     return (addr[2] as i64)*256 + addr[3];
 }
 
+fn no_delay(fd: i64) -> i64 {
+    var on: u8[4] = [1,0,0,0];
+    return checked(wosapi::call(SETOPT, fd, 6, 1, wosapi::address(on), 4));
+}
+
 fn read(fd: i64, data: u8[:]) -> i64 {
     return checked(wosapi::call(RECV, fd, wosapi::address(data), data.len, 0, 0, 0));
 }

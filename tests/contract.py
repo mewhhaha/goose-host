@@ -17,8 +17,8 @@ LIMIT = 25
 
 
 @contextlib.contextmanager
-def server(*args, expected=0, small_window=False):
-    with subprocess.Popen([EXE, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+def server(*args, expected=0, small_window=False, exe=EXE):
+    with subprocess.Popen([exe, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
         watchdog = threading.Timer(LIMIT, proc.kill)
         watchdog.start()
         try:
@@ -68,6 +68,21 @@ class Contract(unittest.TestCase):
             # must observe a quiet wait before shutting down its write side.
             self.assertEqual(client.recv(1), b"")
 
+    def test_write_budget_preserves_suffix(self):
+        with server("--check-writes") as (client, _):
+            self.assertEqual(receive(client, 32769), bytes(range(256))*128 + b"\0")
+            self.assertEqual(client.recv(1), b"")
+
+    def test_buffer_boundaries(self):
+        with server() as (client, _):
+            for size in (4095, 4096, 4097, 16383, 16384, 16385, 65535, 65536, 65537):
+                with self.subTest(size=size):
+                    data = os.urandom(size)
+                    client.sendall(data)
+                    self.assertTrue(receive(client, size) == data)
+            client.shutdown(socket.SHUT_WR)
+            self.assertEqual(client.recv(1), b"")
+
     def test_split_binary_order_and_fin(self):
         with server() as (client, _):
             for part in (b"x", b"\0\xff", bytes(range(256))*257, os.urandom(174263)):
@@ -90,7 +105,6 @@ class Contract(unittest.TestCase):
             self.assertTrue(echo == data, "payload corrupted after writable notification")
             client.shutdown(socket.SHUT_WR)
             self.assertEqual(client.recv(1), b"")
-            self.assertEqual(proc.stderr.readline().strip(), b"multiple writes completed for one read")
 
     def test_idle_deadline(self):
         with server("--short-idle", expected=1) as (client, proc):

@@ -15,6 +15,7 @@ const ABORT: i64 = 53;
 const PIPE: i64 = 32;
 const TIMEOUT: i64 = 60;
 
+let SETOPT = wosapi::DARWIN_setsockopt;
 let BIND = wosapi::DARWIN_bind;
 let LISTEN = wosapi::DARWIN_listen;
 let LOCAL = wosapi::DARWIN_getsockname;
@@ -32,7 +33,7 @@ fn prepare(fd: i64) -> i64 {
     var rc = checked(wosapi::call(wosapi::DARWIN_fcntl, fd, 2, 1)); // FD_CLOEXEC
     if rc == 0 { rc = checked(wosapi::call(wosapi::DARWIN_fcntl, fd, 4, 4)); } // O_NONBLOCK
     if rc == 0 {
-        rc = checked(wosapi::call(wosapi::DARWIN_setsockopt, fd, 65535, 0x1022, wosapi::address(on), 4));
+        rc = checked(wosapi::call(SETOPT, fd, 65535, 0x1022, wosapi::address(on), 4));
     }
     if rc < 0 {
         let _ = close(fd);

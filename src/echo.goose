@@ -15,41 +15,72 @@ fn ready(h: host::Handle, writing: bool, wake: host::Handle, deadline: i64) -> b
     return report("wait", r) && r.handle.id == h.id;
 }
 
-// Keep at most one buffer outstanding. Read again only after every byte
-// has been written. The absolute idle deadline advances on progress alone.
-fn exchange(peer: host::Handle, wake: host::Handle, idle: i64) -> bool {
-    var data: u8[65536] = [0;65536];
-    var deadline = host::now()+idle;
-    var blocked = false;
-    var split = false;
-    loop {
-        let r = host::read(peer, data);
-        if r.code == host::EOF {
-            if split { write_stderr("multiple writes completed for one read\n"); }
-            return report("shutdown", host::shutdown(peer));
+struct Transfer {
+    peer: host::Handle,
+    wake: host::Handle,
+    idle: i64,
+    deadline: i64,
+    blocked: bool = false,
+}
+
+// Keep the suffix on a partial send. A writable indication is only a
+// hint, so neither that indication nor a failed send extends the deadline.
+fn send_all(t: Transfer&, data: const u8[:], budget: i64) -> bool {
+    var sent: i64 = 0;
+    while sent < data.len {
+        let w = host::write(t.peer, data[sent..], budget);
+        if w.code == host::WOULD_BLOCK || w.code == host::INTERRUPTED {
+            if !t.blocked && w.code == host::WOULD_BLOCK {
+                write_stderr("write would block\n");
+                t.blocked = true;
+            }
+            if !ready(t.peer, true, t.wake, t.deadline) { return false; }
+            continue;
         }
+        if !report("write", w) { return false; }
+        sent += w.value;
+        t.deadline = host::now()+t.idle;
+    }
+    return true;
+}
+
+// Keep one outstanding buffer. Short exchanges only touch 4 KiB. Once a
+// read fills it, grow once and offer the full next read in one send.
+fn exchange(t: Transfer&) -> bool {
+    var data: u8[>..] = [];
+    data.resize(4096, 0);
+    loop {
+        let r = host::read(t.peer, data);
+        if r.code == host::EOF { return report("shutdown", host::shutdown(t.peer)); }
         if r.code == host::WOULD_BLOCK || r.code == host::INTERRUPTED {
-            if !ready(peer, false, wake, deadline) { return false; }
+            if !ready(t.peer, false, t.wake, t.deadline) { return false; }
             continue;
         }
         if !report("read", r) { return false; }
-        deadline = host::now()+idle;
-        var sent: i64 = 0;
-        while sent < r.value {
-            let w = host::write(peer, data[sent..r.value]);
-            if w.code == host::WOULD_BLOCK || w.code == host::INTERRUPTED {
-                if !blocked && w.code == host::WOULD_BLOCK {
-                    write_stderr("write would block\n");
-                    blocked = true;
-                }
-                if !ready(peer, true, wake, deadline) { return false; }
-                continue;
-            }
-            if !report("write", w) { return false; }
-            if w.value < r.value-sent { split = true; }
-            sent += w.value;
-            deadline = host::now()+idle;
+        t.deadline = host::now()+t.idle;
+        if !send_all(t, data[..r.value], data.len) { return false; }
+        if r.value == data.len && data.len < 65536 { data.resize(65536, 0); }
+    }
+}
+
+// Use a known buffer, independent of how TCP happens to split reads. The
+// default cap must leave a suffix. Force several more sends through the
+// same loop as the echo using a small, deliberately uneven byte budget.
+fn check_writes(t: Transfer&) -> bool {
+    var data: u8[32769] = [0;32769];
+    for i in data.len { data[i] = i as! u8; }
+    if host::write(t.peer, data, 0).code != host::INVALID ||
+       host::write(t.peer, data, -1).code != host::INVALID ||
+       host::write(t.peer, "").code != host::INVALID { return false; }
+    loop {
+        let w = host::write(t.peer, data);
+        if w.code == host::WOULD_BLOCK || w.code == host::INTERRUPTED {
+            if !ready(t.peer, true, t.wake, t.deadline) { return false; }
+            continue;
         }
+        if !report("default write", w) || w.value <= 0 || w.value > 16384 { return false; }
+        t.deadline = host::now()+t.idle;
+        return send_all(t, data[w.value..], 1023) && report("shutdown", host::shutdown(t.peer));
     }
 }
 
@@ -89,7 +120,7 @@ fn check_priority(peer: host::Handle, wake: host::Handle) -> bool {
     return report("shutdown", host::shutdown(peer));
 }
 
-fn serve(listener: host::Handle, wake: host::Handle, idle: i64, priority: bool) -> bool {
+fn serve(listener: host::Handle, wake: host::Handle, idle: i64, priority: bool, writes: bool) -> bool {
     let port = host::port(listener);
     if !report("port", port) || port.value == 0 { return false; }
     var line: u8[>..] = [];
@@ -103,7 +134,10 @@ fn serve(listener: host::Handle, wake: host::Handle, idle: i64, priority: bool) 
             continue;
         }
         if !report("accept", a) { return false; }
-        let ok = if priority { check_priority(a.handle, wake) } else { exchange(a.handle, wake, idle) };
+        var t = Transfer { peer: a.handle, wake: wake, idle: idle, deadline: host::now()+idle, .. };
+        let ok = if priority { check_priority(a.handle, wake) }
+                 else if writes { check_writes(t) }
+                 else { exchange(t) };
         return report("close peer", host::close(a.handle)) && ok;
     }
 }
@@ -224,8 +258,9 @@ fn main() {
     let checking = argv.len == 2 && argv[1] == "--check";
     let short = argv.len == 2 && argv[1] == "--short-idle";
     let priority = argv.len == 2 && argv[1] == "--check-priority";
-    if argv.len > 1 && !checking && !short && !priority {
-        write_stderr("usage: echo [--check | --check-priority | --short-idle]\n");
+    let writes = argv.len == 2 && argv[1] == "--check-writes";
+    if argv.len > 1 && !checking && !short && !priority && !writes {
+        write_stderr("usage: echo [--check | --check-priority | --check-writes | --short-idle]\n");
         exit(2);
     }
     let listener = host::listen();
@@ -236,7 +271,7 @@ fn main() {
         exit(1);
     }
     let ok = if checking { check(listener.handle, wake.handle) }
-             else { serve(listener.handle, wake.handle, if short { 150000000 } else { 30000000000 }, priority) };
+             else { serve(listener.handle, wake.handle, if short { 150000000 } else { 30000000000 }, priority, writes) };
     let a = report("close wake", host::close(wake.handle));
     let b = report("close listener", host::close(listener.handle));
     if !ok || !a || !b { exit(1); }

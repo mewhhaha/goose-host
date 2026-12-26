@@ -89,7 +89,16 @@ fn accept(h: Handle) -> Result {
     let i = lookup(h);
     if i < 0 { return status(CLOSED); }
     if slots[i].kind != LISTENER { return status(INVALID); }
-    return own(STREAM, native::accept(slots[i].fd));
+    let fd = native::accept(slots[i].fd);
+    if fd < 0 { return result(fd); }
+    // A reply may straddle reads or require several successful sends.
+    // Avoid waiting for an ACK before sending its final short fragment.
+    let rc = native::no_delay(fd);
+    if rc < 0 {
+        let _ = native::close(fd);
+        return result(rc);
+    }
+    return own(STREAM, fd);
 }
 fn read(h: Handle, data: u8[:]) -> Result {
     let i = lookup(h);
@@ -98,13 +107,14 @@ fn read(h: Handle, data: u8[:]) -> Result {
     let n = native::read(slots[i].fd, data);
     return if n == 0 { status(EOF) } else { result(n) };
 }
-fn write(h: Handle, data: const u8[:]) -> Result {
+fn write(h: Handle, data: const u8[:], budget: i64 = 16384) -> Result {
     let i = lookup(h);
     if i < 0 { return status(CLOSED); }
     if slots[i].kind != STREAM || data.len == 0 || data.len > 2147483647 { return status(INVALID); }
     // Bound the bytes offered per turn even on a permanently writable stream.
     // The caller retains the suffix on both short sends and WOULD_BLOCK.
-    let offered = if data.len > 16384 { 16384 } else { data.len };
+    if budget <= 0 { return status(INVALID); }
+    let offered = if data.len > budget { budget } else { data.len };
     let n = native::write(slots[i].fd, data[..offered]);
     return if n == 0 { status(FAILED) } else { result(n) };
 }

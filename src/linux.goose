@@ -12,6 +12,8 @@ const ABORT: i64 = 103;
 const PIPE: i64 = 32;
 const TIMEOUT: i64 = 110;
 
+extern fn no_delay(fd: i64) -> i64 = "gh_nodelay";
+
 fn listen() -> i64 { linux::listen(linux::LOOPBACK, 0, 8) }
 fn port(fd: i64) -> i64 { linux::local_port(fd) }
 fn accept(fd: i64) -> i64 { linux::accept(fd) }
