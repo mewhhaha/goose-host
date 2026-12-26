@@ -1,7 +1,7 @@
 name: Loopback
 on:
   push:
-    branches: [main, "host/**"]
+    branches: [main]
   pull_request:
     branches: [main]
 permissions:
@@ -31,6 +31,7 @@ jobs:
             build/echo
             build/echo.macos.o
             build/echo.exe
+            build/LICENSE-*
   native:
     needs: build
     strategy:
@@ -49,6 +50,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - uses: actions/download-artifact@v4
         with:
           name: echo
@@ -65,4 +69,7 @@ jobs:
           otool -L build/echo
       - name: Run shared suite
         shell: bash
-        run: python3 tests/contract.py
+        run: python tests/contract.py
+      - name: Check lifetime under a low descriptor limit
+        if: runner.os == 'Linux'
+        run: prlimit --nofile=72:72 -- build/echo --check

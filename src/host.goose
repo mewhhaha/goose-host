@@ -107,7 +107,10 @@ fn write(h: Handle, data: const u8[:]) -> Result {
     let i = lookup(h);
     if i < 0 { return status(CLOSED); }
     if slots[i].kind != STREAM || data.len == 0 || data.len > 2147483647 { return status(INVALID); }
-    let n = native::write(slots[i].fd, data);
+    // Bound the bytes offered per turn even on a permanently writable stream.
+    // The caller retains the suffix on both short sends and WOULD_BLOCK.
+    let offered = if data.len > 16384 { 16384 } else { data.len };
+    let n = native::write(slots[i].fd, data[..offered]);
     return if n == 0 { status(FAILED) } else { result(n) };
 }
 fn shutdown(h: Handle) -> Result {

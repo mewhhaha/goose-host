@@ -83,6 +83,7 @@ class Contract(unittest.TestCase):
             self.assertTrue(echo == data, "payload corrupted after writable notification")
             client.shutdown(socket.SHUT_WR)
             self.assertEqual(client.recv(1), b"")
+            self.assertEqual(proc.stderr.readline().strip(), b"partial write completed")
 
     def test_idle_deadline(self):
         with server("--short-idle", expected=1) as (client, proc):

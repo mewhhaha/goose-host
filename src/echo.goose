@@ -21,9 +21,13 @@ fn exchange(peer: host::Handle, wake: host::Handle, idle: i64) -> bool {
     var data: u8[65536] = [0;65536];
     var deadline = host::now()+idle;
     var blocked = false;
+    var partial = false;
     loop {
         let r = host::read(peer, data);
-        if r.code == host::EOF { return report("shutdown", host::shutdown(peer)); }
+        if r.code == host::EOF {
+            if partial { write_stderr("partial write completed\n"); }
+            return report("shutdown", host::shutdown(peer));
+        }
         if r.code == host::WOULD_BLOCK || r.code == host::INTERRUPTED {
             if !ready(peer, false, wake, deadline) { return false; }
             continue;
@@ -42,6 +46,7 @@ fn exchange(peer: host::Handle, wake: host::Handle, idle: i64) -> bool {
                 continue;
             }
             if !report("write", w) { return false; }
+            if w.value < r.value-sent { partial = true; }
             sent += w.value;
             deadline = host::now()+idle;
         }
@@ -69,7 +74,10 @@ fn serve(listener: host::Handle, wake: host::Handle, idle: i64) -> bool {
 
 fn check(listener: host::Handle, wake: host::Handle) -> bool {
     let a = host::accept(listener);
-    if a.code != host::WOULD_BLOCK || a.native_error == 0 { return report("expected would block", a) && false; }
+    if a.code != host::WOULD_BLOCK || a.native_error == 0 {
+        write_stderr("expected would block with native error\n");
+        return false;
+    }
     let deadline = host::now()+30000000;
     if host::wait(listener, false, wake, deadline).code != host::TIMEOUT || host::now() < deadline {
         write_stderr("early deadline\n");
@@ -77,15 +85,20 @@ fn check(listener: host::Handle, wake: host::Handle) -> bool {
     }
     if !report("notify", host::notify(wake)) { return false; }
     let cancelled = host::wait(listener, false, wake, host::now()+2000000000);
-    if cancelled.code != host::WOKEN { return report("expected wake", cancelled) && false; }
+    if cancelled.code != host::WOKEN {
+        write_stderr("expected wake\n");
+        return false;
+    }
     if host::wait(listener, false, wake, host::now()+20000000).code != host::TIMEOUT { return false; }
 
     // Force table and descriptor reuse. Closing an undrained wake must
     // neither wake its successor nor let a stale reference close it.
-    var old = host::Handle {};
+    var previous: host::Handle[64] = [host::Handle {};64];
     for i in 128 {
         let next = host::wakeup();
         if !report("create wake", next) { return false; }
+        let slot = next.handle.id % host::CAPACITY;
+        let old = previous[slot];
         let stale = host::notify(old).code == host::CLOSED &&
                     host::close(old).code == host::CLOSED &&
                     host::wait(listener, false, old, host::now()+1000000).code == host::CLOSED;
@@ -95,7 +108,7 @@ fn check(listener: host::Handle, wake: host::Handle) -> bool {
         if !stale || !clean || !signalled || !closed || host::close(next.handle).code != host::CLOSED {
             return false;
         }
-        old = next.handle;
+        previous[slot] = next.handle;
     }
     var many: host::Handle[62] = [host::Handle {};62];
     var count: i64 = 0;

@@ -32,6 +32,8 @@ def tools(stage):
         if not path.exists():
             tmp = stage / "download"
             subprocess.run(["curl", "-fsSL", "--retry", "3", url, "-o", tmp], check=True)
+            if hashlib.sha256(tmp.read_bytes()).hexdigest() != sha:
+                raise SystemExit(f"Bad download checksum for {url}")
             tmp.replace(path)
         if hashlib.sha256(path.read_bytes()).hexdigest() != sha:
             raise SystemExit(f"Bad archive checksum, remove {path}")
@@ -43,6 +45,9 @@ def tools(stage):
                 members = [m for m in members if m.name.startswith(
                     (f"wtime-{WT}/src/", f"wtime-{WT}/scripts/"))]
             archive.extractall(stage, members=members, filter="data")
+            if name in ("wtime", "goose"):
+                source = f"wtime-{WT}/LICENSE-MIT" if name == "wtime" else f"{GOOSE}/LICENSE"
+                (OUT / f"LICENSE-{name}").write_bytes(archive.extractfile(source).read())
     wt = stage / f"wtime-{WT}"
     spec = importlib.util.spec_from_file_location("wtime_build", wt / "scripts/build.py")
     build = importlib.util.module_from_spec(spec)
