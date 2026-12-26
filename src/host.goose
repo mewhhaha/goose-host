@@ -1,0 +1,155 @@
+namespace host;
+
+import os;
+import backend;
+
+const OK: i64 = 0;
+const WOULD_BLOCK: i64 = 1;
+const TIMEOUT: i64 = 2;
+const RESET: i64 = 3;
+const EOF: i64 = 4;
+const CLOSED: i64 = 5;
+const INVALID: i64 = 6;
+const INTERRUPTED: i64 = 7;
+const WOKEN: i64 = 8;
+const FAILED: i64 = 9;
+const FULL: i64 = 10;
+
+// One event-loop owner. Handles are generation-checked references, never
+// native descriptors. Even copies of a consumed handle become invalid.
+struct Handle { id: i64 = 0 }
+struct Result {
+    code: i64 = 0,
+    native_error: i64 = 0,
+    value: i64 = 0,
+    handle: Handle = Handle {},
+}
+const LISTENER: i64 = 1;
+const STREAM: i64 = 2;
+const WAKE: i64 = 3;
+struct Slot {
+    id: i64 = 0,
+    kind: i64 = 0,
+    fd: i64 = -1,
+    sender: i64 = -1,
+}
+const CAPACITY = 64;
+var slots: Slot[64] = [Slot {}; 64];
+var serial: i64 = 0;
+
+fn status(code: i64) -> Result { Result { code: code, .. } }
+fn result(rc: i64) -> Result {
+    if rc >= 0 { return Result { value: rc, .. }; }
+    let e = -rc;
+    var code = FAILED;
+    if e == native::AGAIN { code = WOULD_BLOCK; }
+    if e == native::INTR { code = INTERRUPTED; }
+    if e == native::RESET || e == native::ABORT || e == native::PIPE { code = RESET; }
+    if e == native::TIMEOUT { code = TIMEOUT; }
+    return Result { code: code, native_error: e, .. };
+}
+
+fn lookup(h: Handle) -> i64 {
+    if h.id <= 0 { return -1; }
+    let index = h.id % CAPACITY;
+    return if slots[index].id == h.id { index } else { -1 };
+}
+
+fn release(fd: i64, sender: i64) -> Result {
+    let a = native::close(fd);
+    let b = if sender >= 0 { native::close(sender) } else { 0 };
+    return result(if a < 0 { a } else { b });
+}
+
+fn own(kind: i64, fd: i64, sender: i64 = -1) -> Result {
+    if fd < 0 { return result(fd); }
+    for i in CAPACITY {
+        if serial == 0x7fffffffffffffff { break; }
+        serial += 1;
+        let index = serial % CAPACITY;
+        if slots[index].id != 0 { continue; }
+        slots[index] = Slot { id: serial, kind: kind, fd: fd, sender: sender };
+        return Result { handle: Handle { id: serial }, .. };
+    }
+    let _ = release(fd, sender);
+    return status(FULL);
+}
+
+fn close(h: Handle) -> Result {
+    let i = lookup(h);
+    if i < 0 { return status(CLOSED); }
+    let slot = slots[i];
+    slots[i] = Slot {};
+    return release(slot.fd, slot.sender);
+}
+
+fn listen() -> Result { own(LISTENER, native::listen()) }
+fn port(h: Handle) -> Result {
+    let i = lookup(h);
+    if i < 0 { return status(CLOSED); }
+    if slots[i].kind != LISTENER { return status(INVALID); }
+    return result(native::port(slots[i].fd));
+}
+fn accept(h: Handle) -> Result {
+    let i = lookup(h);
+    if i < 0 { return status(CLOSED); }
+    if slots[i].kind != LISTENER { return status(INVALID); }
+    return own(STREAM, native::accept(slots[i].fd));
+}
+fn read(h: Handle, data: u8[:]) -> Result {
+    let i = lookup(h);
+    if i < 0 { return status(CLOSED); }
+    if slots[i].kind != STREAM || data.len == 0 || data.len > 2147483647 { return status(INVALID); }
+    let n = native::read(slots[i].fd, data);
+    return if n == 0 { status(EOF) } else { result(n) };
+}
+fn write(h: Handle, data: const u8[:]) -> Result {
+    let i = lookup(h);
+    if i < 0 { return status(CLOSED); }
+    if slots[i].kind != STREAM || data.len == 0 || data.len > 2147483647 { return status(INVALID); }
+    let n = native::write(slots[i].fd, data);
+    return if n == 0 { status(FAILED) } else { result(n) };
+}
+fn shutdown(h: Handle) -> Result {
+    let i = lookup(h);
+    if i < 0 { return status(CLOSED); }
+    if slots[i].kind != STREAM { return status(INVALID); }
+    return result(native::shutdown(slots[i].fd));
+}
+fn wakeup() -> Result {
+    let fd, sender = native::pair();
+    return own(WAKE, fd, sender);
+}
+fn notify(h: Handle) -> Result {
+    let i = lookup(h);
+    if i < 0 { return status(CLOSED); }
+    let slot = slots[i];
+    if slot.kind != WAKE { return status(INVALID); }
+    return result(native::notify(if slot.sender >= 0 { slot.sender } else { slot.fd }));
+}
+fn now() -> i64 { clock_ns() }
+
+// A wake cancels the wait only. There is no retained registration, so a
+// subsequent wait always takes a fresh snapshot of both generations.
+fn wait(h: Handle, writing: bool, wake: Handle, deadline: i64) -> Result {
+    let i = lookup(h);
+    let w = lookup(wake);
+    if i < 0 || w < 0 { return status(CLOSED); }
+    if slots[w].kind != WAKE || slots[i].kind == WAKE ||
+       (writing && slots[i].kind != STREAM) { return status(INVALID); }
+    loop {
+        let start = now();
+        if start >= deadline { return status(TIMEOUT); }
+        let left = deadline - start;
+        let ms = if left > 2147483647000000 { 2147483647 } else { 1 + (left-1)/1000000 };
+        let rc = native::poll(slots[i].fd, writing, slots[w].fd, ms);
+        if rc == 0 || rc == -native::INTR { continue; }
+        if rc < 0 { return result(rc); }
+        if rc == 2 {
+            let drained = native::drain(slots[w].fd);
+            if drained < 0 { return result(drained); }
+            return status(WOKEN);
+        }
+        return Result { handle: h, .. };
+    }
+}
