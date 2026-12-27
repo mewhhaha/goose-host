@@ -12,7 +12,7 @@ const ABORT: i64 = 103;
 const PIPE: i64 = 32;
 const TIMEOUT: i64 = 110;
 
-extern fn no_delay(fd: i64) -> i64 = "gh_nodelay";
+extern fn configure_stream(fd: i64) -> i64 = "gh_stream_options";
 
 fn listen() -> i64 { linux::listen(linux::LOOPBACK, 0, 8) }
 fn port(fd: i64) -> i64 { linux::local_port(fd) }

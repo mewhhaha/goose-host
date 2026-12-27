@@ -36,7 +36,7 @@ fn port(fd: i64) -> i64 {
     return (addr[2] as i64)*256 + addr[3];
 }
 
-fn no_delay(fd: i64) -> i64 {
+fn configure_stream(fd: i64) -> i64 {
     var on: u8[4] = [1,0,0,0];
     return checked(wosapi::call(SETOPT, fd, 6, 1, wosapi::address(on), 4));
 }

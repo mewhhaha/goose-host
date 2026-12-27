@@ -55,7 +55,7 @@ def tools(stage):
     return build, str(stage / GOOSE / "bin/goosew"), str(stage / "wtime-aot")
 
 
-def enable_nodelay(wt):
+def register_stream_options(wt):
     """Register one fixed socket operation in the temporary Linux linker."""
     aot = wt.ROOT / "src/aot"
     imports = aot / "x64_process.goose"
@@ -63,7 +63,7 @@ def enable_nodelay(wt):
     marker = 'name == "wt_socket" ||'
     if source.count(marker) != 1:
         raise SystemExit("Unexpected wtime socket import table")
-    imports.write_text(source.replace(marker, marker + ' name == "gh_nodelay" ||'))
+    imports.write_text(source.replace(marker, marker + ' name == "gh_stream_options" ||'))
     with (aot / "support/runner.goose").open("a") as out:
         out.write("\n" + (ROOT / "src/linux_runner.goose").read_text())
 
@@ -90,7 +90,7 @@ def build(target, stage, wt, goose, aot):
             "--wasm-sparse-stacks", *flags, "--wasm-max-pages", "65536", "-o", str(wasm)])
     if target == "linux":
         result = OUT / "echo"
-        enable_nodelay(wt)
+        register_stream_options(wt)
         # link_linux_host defaults to the builder's native extensions.
         # Use wtime's release baseline for transfer between x64 machines.
         compiler = wt.linux_linker(goose, aot, wt.tool_digest(aot), cache, "-O2", src)

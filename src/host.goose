@@ -96,7 +96,7 @@ fn accept(h: Handle) -> Result {
     if fd < 0 { return result(fd); }
     // A reply may straddle reads or require several successful sends.
     // Avoid waiting for an ACK before sending its final short fragment.
-    let rc = native::no_delay(fd);
+    let rc = native::configure_stream(fd);
     if rc < 0 {
         let _ = native::close(fd);
         return result(rc);
